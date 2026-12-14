@@ -1,0 +1,11 @@
+# Secrets created at runtime — never commit
+01-secure-login-system/storage/app.key
+.env
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp

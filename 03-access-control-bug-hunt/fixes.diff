@@ -1,0 +1,269 @@
+diff --git a/vulnerable/admin/update-user.php b/fixed/admin/update-user.php
+index 7f72877..6e8d94a 100644
+--- a/vulnerable/admin/update-user.php
++++ b/fixed/admin/update-user.php
+@@ -2,12 +2,9 @@
+ // Saves the role / on-off changes made on admin/users.php.
+ require dirname(__DIR__) . '/app/boot.php';
+ 
+-$user = require_login();
+-// ⚠ BUG-06: "only the Accounts page links here", so the Referer header is treated as proof that an admin sent this.
+-// ⚠ BUG-06: the browser (or the attacker) writes that header, so it proves nothing.
+-if (!str_contains($_SERVER['HTTP_REFERER'] ?? '', '/admin/users.php')) {
+-    deny(403);
+-}
++// ✅ FIX BUG-06: the same check as the Accounts page: the signed-in account must be an administrator.
++// ✅ FIX BUG-06: the role comes from the database (see app/auth.php), never from a header the browser writes.
++$user = require_role('admin');
+ post_only();
+ csrf_check();
+ 
+diff --git a/vulnerable/api/appointment.php b/fixed/api/appointment.php
+index 2d859ce..fee11db 100644
+--- a/vulnerable/api/appointment.php
++++ b/fixed/api/appointment.php
+@@ -8,15 +8,18 @@ if (!$user) {
+ }
+ 
+ $id = id_from($_GET);
+-// ⚠ BUG-01: the visit is looked up by its id alone. The page that calls this API only lists your own visits,
+-// ⚠ BUG-01: but the API never checks whose visit it is, and it returns more fields than the panel shows.
+-$visit = one('SELECT a.id, a.scheduled_at, a.status, a.reason, d.full_name AS doctor,
+-                     p.full_name AS patient, p.birthdate, p.phone, c.diagnosis, c.prescription, c.notes
++// ✅ FIX BUG-01: whose visit it is is part of the query: a patient gets only their own visits, a doctor only the ones
++// ✅ FIX BUG-01: booked with them, an admin none (admins manage accounts, not medical records). Anything else is a 404.
++$ownerColumn = ['patient' => 'a.patient_id', 'doctor' => 'a.doctor_id'][$user['role']] ?? null;   // fixed list, never user input
++if ($ownerColumn === null) {
++    json_out(404, ['error' => 'Appointment not found.']);
++}
++// ✅ FIX BUG-01: only the fields the Details panel shows. No birth date or phone number.
++$visit = one("SELECT a.id, a.scheduled_at, a.status, a.reason, d.full_name AS doctor, c.diagnosis, c.prescription, c.notes
+               FROM appointments a
+-              JOIN users p ON p.id = a.patient_id
+               JOIN users d ON d.id = a.doctor_id
+               LEFT JOIN consultations c ON c.appointment_id = a.id
+-              WHERE a.id = ?', [$id]);
++              WHERE a.id = ? AND $ownerColumn = ?", [$id, $user['id']]);
+ 
+ if (!$visit) {
+     json_out(404, ['error' => 'Appointment not found.']);
+diff --git a/vulnerable/app/auth.php b/fixed/app/auth.php
+index 49d29db..761a52e 100644
+--- a/vulnerable/app/auth.php
++++ b/fixed/app/auth.php
+@@ -47,27 +47,32 @@ function sign_in(array $user): void
+ {
+     session_regenerate_id(true);             // new session id at login (stops session fixation)
+     unset($_SESSION['_token']);
+-    // ⚠ BUG-08: the user's role is copied into the session once, at sign-in, and trusted from then on.
+-    $_SESSION['user'] = ['id' => (int) $user['id'], 'full_name' => $user['full_name'], 'email' => $user['email'], 'role' => $user['role']];
++    // ✅ FIX BUG-08: the session remembers only WHO you are. What you may do is looked up again on every request.
++    $_SESSION['user_id'] = (int) $user['id'];
+ }
+ 
+ function current_user(): ?array
+ {
+-    static $debugChecked = false;
+-    if (empty($_SESSION['user'])) {
++    static $user = false;                    // looked up once per request
++    if ($user !== false) {
++        return $user;
++    }
++    $user = null;
++    if (empty($_SESSION['user_id'])) {
+         return null;
+     }
+-    // ⚠ BUG-05: a developer shortcut was left in: ?view_as=<user id> on any page switches the session to that account.
+-    $viewAs = query('view_as', 9);
+-    if (!$debugChecked && $viewAs !== '' && ctype_digit($viewAs)) {
+-        $debugChecked = true;
+-        $other = one('SELECT id, full_name, email, role FROM users WHERE id = ?', [(int) $viewAs]);
+-        if ($other) {
+-            sign_in($other);
+-        }
++    // ✅ FIX BUG-05: the "?view_as=" developer shortcut is deleted. Nothing in a URL can change who you are signed in as.
++    // ✅ FIX BUG-08: role and on/off status come fresh from the database, so the admin's changes apply on the next click.
++    $row = one('SELECT id, full_name, email, role, is_active FROM users WHERE id = ?', [$_SESSION['user_id']]);
++    if (!$row || !$row['is_active']) {
++        $_SESSION = [];                      // switched off (or deleted) while signed in: end this session now
++        session_regenerate_id(true);
++        flash('info', 'Your account was switched off. Please contact the clinic.');
++        return null;
+     }
+-    // ⚠ BUG-08: the role comes from the session, so a role change or deactivation by the admin is never noticed.
+-    return $_SESSION['user'];
++    $row['id'] = (int) $row['id'];
++    $user = $row;
++    return $user;
+ }
+ 
+ function require_login(): array
+diff --git a/vulnerable/app/config.php b/fixed/app/config.php
+index c14949e..944e03e 100644
+--- a/vulnerable/app/config.php
++++ b/fixed/app/config.php
+@@ -2,15 +2,15 @@
+ // LunasCare Booking — settings. XAMPP defaults: MySQL user "root" with an empty password.
+ 
+ const APP_NAME = 'LunasCare Booking';
+-const BUILD    = 'vulnerable';            // only changes the banner at the top of every page
++const BUILD    = 'fixed';                 // only changes the banner at the top of every page
+ 
+ const DB_HOST = 'localhost';
+ const DB_PORT = 3306;
+-const DB_NAME = 'lunas_hunt_vulnerable';
++const DB_NAME = 'lunas_hunt_fixed';
+ const DB_USER = 'root';
+ const DB_PASS = '';
+ 
+-const SESSION_NAME = 'LUNAS_HUNT_VULN';   // each build has its own cookie, so both can be open at once
++const SESSION_NAME = 'LUNAS_HUNT_FIXED';  // each build has its own cookie, so both can be open at once
+ const IDLE_MINUTES = 30;
+ 
+ const ROLES        = ['patient', 'doctor', 'admin'];
+diff --git a/vulnerable/appointments.php b/fixed/appointments.php
+index 1f1c48f..1b0bfe4 100644
+--- a/vulnerable/appointments.php
++++ b/fixed/appointments.php
+@@ -27,13 +27,16 @@ page_top('My appointments', 'appointments.php');
+                 <td><?= status_tag($a['status']) ?></td>
+                 <td class="actions">
+                     <button class="btn btn-soft btn-sm" type="button" data-appointment="<?= (int) $a['id'] ?>">Details</button>
+-                    <?php if ($a['status'] === 'booked' && strtotime($a['scheduled_at']) > time()): ?>
++                    <?php // ✅ FIX BUG-07: the server decides whether the visit can still be cancelled, and only then prints the button. ?>
++                    <?php if ($a['status'] === 'booked' && strtotime($a['scheduled_at']) - time() >= CANCEL_HOURS * 3600): ?>
+                         <form method="post" action="cancel.php" data-starts="<?= e(date('c', strtotime($a['scheduled_at']))) ?>">
+                             <?= csrf_field() ?>
+                             <input type="hidden" name="id" value="<?= (int) $a['id'] ?>">
+                             <button class="btn btn-line btn-sm" type="submit">Cancel</button>
+                             <span class="late dim small" hidden>Less than <?= CANCEL_HOURS ?> h away: please call the clinic.</span>
+                         </form>
++                    <?php elseif ($a['status'] === 'booked' && strtotime($a['scheduled_at']) > time()): ?>
++                        <span class="dim small">Less than <?= CANCEL_HOURS ?> h away: please call the clinic.</span>
+                     <?php endif; ?>
+                 </td>
+             </tr>
+diff --git a/vulnerable/cancel.php b/fixed/cancel.php
+index 1971620..fb9a77c 100644
+--- a/vulnerable/cancel.php
++++ b/fixed/cancel.php
+@@ -13,7 +13,11 @@ if ($visit['status'] !== 'booked' || strtotime($visit['scheduled_at']) <= time()
+     flash('bad', 'Only upcoming visits can be cancelled.');
+     redirect('appointments.php');
+ }
+-// ⚠ BUG-07: the 24-hour rule lives only in assets/app.js, which greys out the button. This file never checks the time left.
++// ✅ FIX BUG-07: the 24-hour rule is checked here, on the server. The greyed-out button in app.js is only a convenience.
++if (strtotime($visit['scheduled_at']) - time() < CANCEL_HOURS * 3600) {
++    flash('bad', 'Online cancellation closes ' . CANCEL_HOURS . ' hours before the visit. Please call the clinic.');
++    redirect('appointments.php');
++}
+ 
+ run("UPDATE appointments SET status = 'cancelled', updated_at = ? WHERE id = ?", [now(), $visit['id']]);
+ flash('ok', 'Your visit on ' . when($visit['scheduled_at']) . ' is cancelled.');
+diff --git a/vulnerable/doctor/consult.php b/fixed/doctor/consult.php
+index 91881aa..276e652 100644
+--- a/vulnerable/doctor/consult.php
++++ b/fixed/doctor/consult.php
+@@ -4,12 +4,12 @@ require dirname(__DIR__) . '/app/boot.php';
+ $user = require_role('doctor');
+ 
+ $id = id_from(is_post() ? $_POST : $_GET);
+-// ⚠ BUG-04: this checks that you are *a* doctor, but not that the visit is booked with *you*.
++// ✅ FIX BUG-04: the visit must be booked with the signed-in doctor. Another doctor's visit gets the same 404 as a missing one.
+ $visit = one('SELECT a.id, a.scheduled_at, a.reason, a.status, a.doctor_id, p.full_name AS patient, p.birthdate, d.full_name AS doctor
+               FROM appointments a
+               JOIN users p ON p.id = a.patient_id
+               JOIN users d ON d.id = a.doctor_id
+-              WHERE a.id = ?', [$id]);
++              WHERE a.id = ? AND a.doctor_id = ?', [$id, $user['id']]);
+ if (!$visit || $visit['status'] === 'cancelled') {
+     deny(404);
+ }
+diff --git a/fixed/lab-result.php b/fixed/lab-result.php
+new file mode 100644
+index 0000000..a63fc32
+--- /dev/null
++++ b/fixed/lab-result.php
+@@ -0,0 +1,21 @@
++<?php
++// ✅ FIX BUG-02: the only way to get a lab-result PDF:  lab-result.php?id=2
++// The files live in storage/lab-results/ under random names. storage/.htaccess blocks direct downloads (Apache);
++// tools/dev-router.php does the same for "php -S".
++require __DIR__ . '/app/boot.php';
++
++$user = require_role('patient');
++
++// ✅ FIX BUG-02: looked up by id AND owner. Someone else's result gets the same 404 as one that doesn't exist.
++$lab = one('SELECT id, file_name FROM lab_results WHERE id = ? AND patient_id = ?', [id_from($_GET), $user['id']]);
++$path = $lab ? __DIR__ . '/storage/lab-results/' . basename($lab['file_name']) : '';
++if (!$lab || !is_file($path)) {
++    deny(404);
++}
++
++header_remove('Content-Security-Policy');      // object-src 'none' would stop the browser's built-in PDF viewer
++header('Content-Type: application/pdf');
++header('Content-Length: ' . filesize($path));
++header('Content-Disposition: inline; filename="lab-result-' . (int) $lab['id'] . '.pdf"');
++header('Cache-Control: private, no-store');
++readfile($path);
+diff --git a/vulnerable/lab-results.php b/fixed/lab-results.php
+index 71aa4e4..b70ed5b 100644
+--- a/vulnerable/lab-results.php
++++ b/fixed/lab-results.php
+@@ -17,8 +17,8 @@ page_top('Lab results', 'lab-results.php');
+             <tr>
+                 <td class="nowrap"><?= e(when($lab['released_at'], 'M j, Y')) ?></td>
+                 <td><?= e($lab['test_name']) ?></td>
+-                <?php // ⚠ BUG-02: a direct link into a public folder. The names count up (LAB-2026-0001.pdf, -0002…) and the web server sends them to anyone. ?>
+-                <td><a class="btn btn-soft btn-sm" href="uploads/lab-results/<?= e($lab['file_name']) ?>" target="_blank" rel="noopener">Open PDF</a></td>
++                <?php // ✅ FIX BUG-02: the link goes through lab-result.php, which checks that the result is yours before sending the file. ?>
++                <td><a class="btn btn-soft btn-sm" href="lab-result.php?id=<?= (int) $lab['id'] ?>" target="_blank" rel="noopener">Open PDF</a></td>
+             </tr>
+         <?php endforeach; ?>
+         </tbody>
+diff --git a/vulnerable/register.php b/fixed/register.php
+index a9728bb..e4d286e 100644
+--- a/vulnerable/register.php
++++ b/fixed/register.php
+@@ -15,8 +15,8 @@ if (is_post()) {
+     }
+     $form['email'] = strtolower($form['email']);
+     $password = post_secret('password');
+-    // ⚠ BUG-03: the new account's role is read from the form (a hidden field), so the visitor decides it.
+-    $role = post('role', 20) ?: 'patient';
++    // ✅ FIX BUG-03: sign-up always makes a patient. The form has no role field, and any "role" sent anyway is ignored.
++    $role = 'patient';
+ 
+     if (mb_strlen($form['full_name']) < 2) {
+         $errors[] = 'Enter your full name.';
+@@ -59,7 +59,6 @@ page_top('Create an account');
+     <?php if ($errors): ?><div class="msg msg-bad"><ul><?php foreach ($errors as $error): ?><li><?= e($error) ?></li><?php endforeach; ?></ul></div><?php endif; ?>
+     <form class="form" method="post" action="register.php" novalidate>
+         <?= csrf_field() ?>
+-        <input type="hidden" name="role" value="patient">
+         <label>Full name <input name="full_name" value="<?= e($form['full_name']) ?>" autocomplete="name" required></label>
+         <label>Email <input type="email" name="email" value="<?= e($form['email']) ?>" autocomplete="email" required></label>
+         <div class="row2">
+diff --git a/fixed/storage/.htaccess b/fixed/storage/.htaccess
+new file mode 100644
+index 0000000..b66e808
+--- /dev/null
++++ b/fixed/storage/.htaccess
+@@ -0,0 +1 @@
++Require all denied
+diff --git a/vulnerable/uploads/lab-results/LAB-2026-0004.pdf b/fixed/storage/lab-results/3dd9970a740094040af9f023e6cac84e.pdf
+similarity index 100%
+rename from vulnerable/uploads/lab-results/LAB-2026-0004.pdf
+rename to fixed/storage/lab-results/3dd9970a740094040af9f023e6cac84e.pdf
+diff --git a/vulnerable/uploads/lab-results/LAB-2026-0002.pdf b/fixed/storage/lab-results/7bef91d3eb3355e10a7a975fddc0c46f.pdf
+similarity index 100%
+rename from vulnerable/uploads/lab-results/LAB-2026-0002.pdf
+rename to fixed/storage/lab-results/7bef91d3eb3355e10a7a975fddc0c46f.pdf
+diff --git a/vulnerable/uploads/lab-results/LAB-2026-0001.pdf b/fixed/storage/lab-results/7deb7cdc8affac6e3970451fe85ea2db.pdf
+similarity index 100%
+rename from vulnerable/uploads/lab-results/LAB-2026-0001.pdf
+rename to fixed/storage/lab-results/7deb7cdc8affac6e3970451fe85ea2db.pdf
+diff --git a/vulnerable/uploads/lab-results/LAB-2026-0003.pdf b/fixed/storage/lab-results/c2db771f70f87737932a3ecbf3b2a63e.pdf
+similarity index 100%
+rename from vulnerable/uploads/lab-results/LAB-2026-0003.pdf
+rename to fixed/storage/lab-results/c2db771f70f87737932a3ecbf3b2a63e.pdf
